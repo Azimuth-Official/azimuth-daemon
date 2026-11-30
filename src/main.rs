@@ -706,6 +706,9 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
 
+            // Keep the cycle under the per-minute ceiling a server 429 reported (if one has).
+            let learned = app_state.status.read().await.pending.ceiling().map(|c| c as u32);
+            scanner.set_rate_ceiling(learned);
             scanner_active.store(true, std::sync::atomic::Ordering::Relaxed);
             let stalls_before = sdr::dongle::stall_total();
             let observations = tokio::task::block_in_place(|| {

@@ -168,6 +168,8 @@ pub struct Scanner {
     retune_delay_ms: u32,
     capture_retries: u32,
     max_observations_per_cycle: u32,
+    /// Per-minute observation ceiling learned from a server 429; not part of the scan plan.
+    rate_ceiling: Option<u32>,
     recovery_manager: RecoveryManager,
     /// Recovery actions (reopen, bus reset, ...) executed so far; a dwell is void if this moved during it.
     recoveries_run: u32,
@@ -281,7 +283,28 @@ fn should_rediscover(
     !interval.is_zero() && elapsed >= interval
 }
 
+/// Observations one cycle may keep. Without a known server ceiling it is the configured cap; with
+/// one (observations per minute) it is also held to the per-cycle share of that minute
+/// (`ceiling * interval / 60`, at least 1), so a cycle is not rejected whole. 0 = unlimited.
+pub(crate) fn effective_cycle_cap(configured: u32, ceiling: Option<u32>, interval_secs: u32) -> u32 {
+    let Some(c) = ceiling else { return configured };
+    let share = (u64::from(c) * u64::from(interval_secs) / 60).max(1);
+    let limit = u32::try_from(share.min(u64::from(c))).unwrap_or(c);
+    if configured == 0 { limit } else { configured.min(limit) }
+}
+
 impl Scanner {
+    /// The server's per-minute ceiling for this node, learned from a 429 (`None` = not known).
+    /// Survives `apply_plan`.
+    #[allow(dead_code)] // set by the daemon binary's scan loop
+    pub fn set_rate_ceiling(&mut self, ceiling: Option<u32>) {
+        self.rate_ceiling = ceiling;
+    }
+
+    fn cycle_cap(&self) -> u32 {
+        effective_cycle_cap(self.max_observations_per_cycle, self.rate_ceiling, self.interval_seconds)
+    }
+
     pub fn new(config: &ScanningConfig, dbm_offset: f32) -> Self {
         let mode = ScanMode::from_str(&config.mode);
 
@@ -319,6 +342,7 @@ impl Scanner {
             retune_delay_ms: config.retune_delay_ms,
             capture_retries: config.capture_retries,
             max_observations_per_cycle: config.max_observations_per_cycle,
+            rate_ceiling: None,
             recovery_manager: RecoveryManager::new(),
             recoveries_run: 0,
             dtv_plan: DtvPlan::from_config(&config.dtv),
@@ -897,7 +921,7 @@ impl Scanner {
         }
 
         // Cap observations per cycle — strongest signals first
-        let cap = self.max_observations_per_cycle as usize;
+        let cap = self.cycle_cap() as usize;
         if cap > 0 && observations.len() > cap {
             observations.sort_by(|a, b| {
                 let sa = a.signal_strength_dbm.unwrap_or(f64::MIN);
@@ -1975,3 +1999,6 @@ mod tests_pll;
 
 #[cfg(test)]
 mod tests_dwell;
+
+#[cfg(test)]
+mod tests_ceiling;
