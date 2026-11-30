@@ -353,6 +353,28 @@ pub fn rejected_from_error(err: &anyhow::Error) -> Vec<RejectedObservation> {
         .unwrap_or_default()
 }
 
+/// The one field of a per-minute rate-limit 429 body the daemon reads.
+#[derive(Deserialize)]
+struct RateLimitBody {
+    #[serde(default)]
+    max_observations_per_minute: Option<u64>,
+}
+
+/// The per-minute observation ceiling the server reports in a 429 body
+/// (`max_observations_per_minute`), or `None` for any other status, an old server
+/// that sends no such field, or a value that is not a positive integer. Huge
+/// values saturate at `u32::MAX`.
+pub fn ceiling_from_error(err: &anyhow::Error) -> Option<u32> {
+    let e = err.downcast_ref::<HttpStatusError>()?;
+    if e.status != 429 {
+        return None;
+    }
+    // The body is "Observation submit failed: <json>"; find the JSON object.
+    let start = e.body.find('{')?;
+    let n = serde_json::from_str::<RateLimitBody>(&e.body[start..]).ok()?.max_observations_per_minute?;
+    (n >= 1).then(|| u32::try_from(n).unwrap_or(u32::MAX))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -563,3 +585,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "api_client_ceiling_tests.rs"]
+mod ceiling_tests;
