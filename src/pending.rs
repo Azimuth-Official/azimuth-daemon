@@ -104,6 +104,9 @@ struct Inner {
     ok_streak: u32,
     /// Request size before the current run of 413 splits began.
     pre_split: Option<usize>,
+    /// The server's per-minute ceiling, learned from a 429 body (`None` until one carries it).
+    /// Requests never grow past it.
+    ceiling: Option<usize>,
     /// A `flush` is in progress (the buffer has one sender).
     flushing: bool,
     next_seq: u64,
@@ -129,6 +132,7 @@ impl Default for Inner {
             max_req: MAX_REQUEST_OBSERVATIONS,
             ok_streak: 0,
             pre_split: None,
+            ceiling: None,
             flushing: false,
             next_seq: 0,
             next_group: 1,
@@ -144,6 +148,11 @@ impl Default for Inner {
 }
 
 impl Inner {
+    /// Largest request size allowed now: the default, or the server's ceiling when lower.
+    fn req_limit(&self) -> usize {
+        self.ceiling.map_or(MAX_REQUEST_OBSERVATIONS, |c| c.clamp(1, MAX_REQUEST_OBSERVATIONS))
+    }
+
     /// Index of the entry holding `keys[0]`, if the whole run is still queued, in order and
     /// contiguous. Any mismatch (a member was evicted) counts as not found, so the caller
     /// never removes entries that were not in the run.
@@ -330,12 +339,13 @@ impl PendingBuffer {
         if let Some(p) = g.locate(keys) {
             g.take(p, keys.len());
             g.delivered += keys.len();
-            if g.max_req < MAX_REQUEST_OBSERVATIONS {
+            let lim = g.req_limit();
+            if g.max_req < lim {
                 g.ok_streak += 1;
                 if g.ok_streak >= RECOVER_AFTER {
-                    g.max_req = (g.max_req * 2).min(MAX_REQUEST_OBSERVATIONS);
+                    g.max_req = (g.max_req * 2).min(lim);
                     g.ok_streak = 0;
-                    if g.max_req >= MAX_REQUEST_OBSERVATIONS {
+                    if g.max_req >= lim {
                         g.pre_split = None;
                     }
                 }
@@ -399,9 +409,38 @@ impl PendingBuffer {
     fn unshrink(&self) {
         let mut g = self.lock();
         if let Some(n) = g.pre_split.take() {
-            g.max_req = n;
+            // The size before the splits may predate the ceiling.
+            g.max_req = n.min(g.req_limit());
         }
         g.ok_streak = 0;
+    }
+
+    /// The server's per-minute ceiling learned from a 429 body, if any.
+    #[allow(dead_code)] // read by the scanner's cycle clamp (daemon binary only)
+    pub fn ceiling(&self) -> Option<usize> {
+        self.lock().ceiling
+    }
+
+    /// Remember the server's per-minute `ceiling` (a later value replaces it, up or down) and
+    /// cap the request size at it. Returns true when the ceiling changed; the operator gets one
+    /// warning per change, not one per 429.
+    fn clamp_to_ceiling(&self, ceiling: usize) -> bool {
+        let ceiling = ceiling.max(1);
+        let mut g = self.lock();
+        let changed = g.ceiling != Some(ceiling);
+        g.ceiling = Some(ceiling);
+        if g.max_req > ceiling {
+            g.max_req = ceiling;
+            g.ok_streak = 0;
+            g.cur = None;
+        }
+        if changed {
+            warn!(ceiling, max_request = g.max_req,
+                "Server per-minute ceiling: this node may submit at most {ceiling} observations per minute \
+                 (max_observations_per_minute={ceiling}); requests are now capped at {ceiling}. Lower \
+                 scanning.max_observations_per_cycle (and/or raise scanning.interval_seconds) so a cycle stays under it");
+        }
+        changed
     }
 
     /// Keep the chunk after a retryable failure (no jitter; see [`failed_jit`]).
@@ -529,9 +568,11 @@ pub struct Flushed {
 /// of time per call. Empty result = no request was made. Effects per answer:
 /// 2xx removes the chunk; a retryable failure keeps it, sets the wait and ends
 /// the call; 413 halves the request size and resends at once (a single item is
-/// parked); any other 4xx parks the chunk (a 401 also ends the call). Every
-/// request, a 413 split included, counts toward the budget, and a call that
-/// ends on a 413 holds the buffer for [`MIN_BACKOFF`].
+/// parked); any other 4xx parks the chunk (a 401 also ends the call). A 429 whose
+/// body names a per-minute ceiling below the chunk size is treated like a 413 (the
+/// size is capped at the ceiling and the rest resent at once). Every
+/// request, a 413 or ceiling split included, counts toward the budget, and a call that
+/// ends on one holds the buffer for [`MIN_BACKOFF`].
 ///
 /// One sender per buffer: a call made while another is in progress only queues
 /// `new` and returns empty (the running call sends it).
@@ -551,9 +592,11 @@ pub async fn flush(
     let mut out = Vec::new();
     let (mut requests, mut steps) = (0usize, 0usize);
     let mut last_413 = false;
+    let mut last_ceiling = false;
     while requests < DRAIN_MAX_REQUESTS && steps < 64 && started.elapsed() < DRAIN_BUDGET {
         steps += 1;
         last_413 = false;
+        last_ceiling = false;
         let Some(chunk) = buf.chunk(now + started.elapsed()) else { break };
         let count = chunk.len();
         let keys: Vec<&str> = chunk.iter().map(|(_, k)| k.as_str()).collect();
@@ -565,15 +608,30 @@ pub async fn flush(
         let result = client.submit_body(&body, count).await;
         let at = now + started.elapsed();
         let (mut kept, mut parked, mut stop) = (false, 0, false);
+        // A 429 body may carry the node's per-minute ceiling; a chunk larger than it can never be admitted.
+        let ceiling = result.as_ref().err().and_then(crate::api_client::ceiling_from_error);
+        let over = ceiling.filter(|c| count > *c as usize);
         match result.as_ref() {
             Ok(_) => {
                 buf.done(&keys);
+                requests += 1;
+            }
+            Err(_) if over.is_some() => {
+                // Like a 413: resend at once in pieces the ceiling allows, with no backoff.
+                buf.clamp_to_ceiling(over.unwrap_or(1) as usize);
+                kept = true;
+                last_ceiling = true;
                 requests += 1;
             }
             Err(e) => match retry_wait(e) {
                 Some(wait) => {
                     buf.failed_jit(wait, at, jitter_factor());
                     warn!(status = %status_label(e), count, pending = buf.len(), "Observation submit failed; batch kept for retry");
+                    // Within the ceiling but still 429 (the window is partly used): normal Retry-After
+                    // wait, and remember the ceiling. After failed_jit, which finds its chunk through `cur`.
+                    if let Some(c) = ceiling {
+                        buf.clamp_to_ceiling(c as usize);
+                    }
                     kept = true;
                     requests += 1;
                 }
@@ -602,7 +660,7 @@ pub async fn flush(
             break;
         }
     }
-    if last_413 {
+    if last_413 || last_ceiling {
         buf.hold(now + started.elapsed() + MIN_BACKOFF);
     }
     out
@@ -677,3 +735,7 @@ mod tests {
 #[cfg(test)]
 #[path = "pending_tests.rs"]
 mod n8_tests;
+
+#[cfg(test)]
+#[path = "pending_ceiling_tests.rs"]
+mod ceiling_tests;
