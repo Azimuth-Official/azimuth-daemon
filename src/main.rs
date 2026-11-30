@@ -251,6 +251,12 @@ async fn main() -> anyhow::Result<()> {
     if verdict.state == ConfigState::AwaitingSetup {
         warn!("Node is not set up yet (API key and location) — run 'azimuth-daemon --setup' or use the desktop app");
     }
+    // Advice only, never a config error: scan settings that can exceed the server's per-minute limit.
+    if load_error.is_none() {
+        for w in config.rate_ceiling_warnings() {
+            warn!(field = %w.field, "{}", w.message);
+        }
+    }
     let has_valid_api_key = !config.api.key.is_empty() && config.api.key != "YOUR_API_KEY_HERE";
 
     // Live API key, shared between ApiClient and the status server so

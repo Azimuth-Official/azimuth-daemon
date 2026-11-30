@@ -80,7 +80,10 @@ weight_fm = 1
 retune_delay_ms = 100
 # Number of capture retries on USB errors (exponential backoff: 200/400/800ms)
 capture_retries = 3
-# Maximum observations submitted per scan cycle (strongest signals first)
+# Maximum observations submitted per scan cycle (strongest signals first).
+# The server accepts at most 60 observations per minute from a node and rejects a batch that
+# would go over (HTTP 429, nothing stored). Keep this at 60 or less, and keep
+# max_observations_per_cycle * 60 / interval_seconds at 60 or less.
 max_observations_per_cycle = 20
 
 [scanning.fm]

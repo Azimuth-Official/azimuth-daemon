@@ -518,6 +518,12 @@ fn default_probe_retry_max() -> u64 {
     1800
 }
 
+/// Most observations per minute the server accepts from one node of the tier a daemon (and the
+/// phone-OTG path) registers as, `tier1_rtlsdr`; mirrors the server's per-minute limit. The
+/// ceiling in a 429 response body is authoritative at runtime; this only drives the config
+/// warning in [`Config::rate_ceiling_warnings`].
+pub const NODE_OBSERVATIONS_PER_MIN_CEILING: u32 = 60;
+
 impl Config {
     pub fn validate(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
@@ -608,6 +614,40 @@ impl Config {
         } else {
             Err(errors)
         }
+    }
+
+    /// Non-fatal advice (log only) about scan settings that can offer the server more observations
+    /// than a node may submit per minute: the server rejects such a batch whole with HTTP 429 and
+    /// stores nothing. At most one warning. This is deliberately NOT part of `validate()`: an error
+    /// there marks the config invalid and stops the scan loop.
+    #[allow(dead_code)] // used by the daemon binary; the Android library build never calls it
+    pub fn rate_ceiling_warnings(&self) -> Vec<ConfigProblem> {
+        let Some(s) = self.scanning.as_ref().filter(|s| s.enabled) else {
+            return Vec::new();
+        };
+        let (ceiling, cap, interval) = (NODE_OBSERVATIONS_PER_MIN_CEILING, s.max_observations_per_cycle, s.interval_seconds);
+        let field = "scanning.max_observations_per_cycle".to_string();
+        if cap == 0 || cap > ceiling {
+            let shown = if cap == 0 { "0 (unlimited)".to_string() } else { cap.to_string() };
+            return vec![ConfigProblem {
+                field,
+                message: format!(
+                    "{shown} is above the server's {ceiling} observations/minute ceiling for a node; a cycle that finds more than {ceiling} is rejected whole (HTTP 429) and earns no points. Use {ceiling} or less."
+                ),
+            }];
+        }
+        // interval 0 is a validation error already; never divide by it.
+        if interval > 0 && u64::from(cap) * 60 > u64::from(ceiling) * u64::from(interval) {
+            let rate = u64::from(cap) * 60 / u64::from(interval);
+            let safe = (u64::from(ceiling) * u64::from(interval) / 60).max(1);
+            return vec![ConfigProblem {
+                field,
+                message: format!(
+                    "{cap} observations every {interval} s is {rate} per minute, above the server's {ceiling} observations/minute ceiling for a node; submissions over it are rejected (HTTP 429) and earn no points. Use {safe} or less, or raise scanning.interval_seconds."
+                ),
+            }];
+        }
+        Vec::new()
     }
 
     /// Resolve `region` (ISO country code or AUTO) into concrete sweep plans and
@@ -1221,3 +1261,7 @@ gain = -1
         }
     }
 }
+
+#[cfg(test)]
+#[path = "config_ceiling_tests.rs"]
+mod ceiling_tests;

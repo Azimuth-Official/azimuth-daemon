@@ -722,6 +722,10 @@ async fn config_write_handler(
     if verdict.state != ConfigState::Ok {
         return config_rejection(verdict.state, config.problems());
     }
+    // Advice only (never rejects the write): settings that can exceed the server's per-minute limit.
+    for w in config.rate_ceiling_warnings() {
+        warn!(field = %w.field, "{}", w.message);
+    }
     // Persist exactly what the user sent: the region-derived scan plan is
     // recomputed from the location on every apply and must not be frozen into
     // config.toml (a later move would otherwise look like a hand-customised plan).
