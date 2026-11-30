@@ -159,7 +159,7 @@ dependencies = [
 
 [[package]]
 name = "azimuth-daemon"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "android_logger",
  "anyhow",
