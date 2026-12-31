@@ -17,6 +17,8 @@ services:
     # build: .
     container_name: azimuth-node
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
 
     # RTL-SDR USB passthrough (real hardware). The container runs as the non-root
     # `azimuth` user, so for device access add the HOST's numeric device gid via
